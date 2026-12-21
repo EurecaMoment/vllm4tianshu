@@ -397,6 +397,7 @@ class NCCLLibrary:
 
         if so_file not in NCCLLibrary.path_to_dict_mapping:
             _funcs: dict[str, Any] = {}
+            is_corex = type(current_platform).__module__.startswith("vllm_iluvatar.")
             for func in NCCLLibrary.exported_functions:
                 try:
                     f = getattr(self.lib, func.name)
@@ -417,7 +418,7 @@ class NCCLLibrary:
                                 func.name,
                                 so_file,
                             )
-                        if current_platform.is_rocm():
+                        if current_platform.is_rocm() or is_corex:
                             # Having an exception here on ROCm platform is
                             # not allowed during graph capturing
                             continue
@@ -429,7 +430,7 @@ class NCCLLibrary:
                         # vLLM's CUDA path already requires that version.
                         # PyNcclCommunicator checks has_symbol() before
                         # calling either.
-                        if current_platform.is_rocm():
+                        if current_platform.is_rocm() or is_corex:
                             continue
                     raise
             NCCLLibrary.path_to_dict_mapping[so_file] = _funcs

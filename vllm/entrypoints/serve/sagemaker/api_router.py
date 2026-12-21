@@ -63,6 +63,10 @@ def attach_router(
     snapshot = _snapshot_handler_levels()
     try:
         _attach_router(app, supported_tasks, model_config)
+    except ModuleNotFoundError as error:
+        if error.name != "model_hosting_container_standards":
+            raise
+        app.state.sagemaker_routes_available = False
     finally:
         _restore_handler_levels(snapshot)
 
@@ -149,6 +153,8 @@ def sagemaker_standards_bootstrap(app: FastAPI) -> FastAPI:
     model_hosting_container_standards may reconfigure root logging, and
     bootstrap must run with the original levels.
     """
+    if getattr(app.state, "sagemaker_routes_available", True) is False:
+        return app
     snapshot = _snapshot_handler_levels()
     try:
         import model_hosting_container_standards.sagemaker as sagemaker_standards

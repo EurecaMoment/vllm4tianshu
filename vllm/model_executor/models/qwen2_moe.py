@@ -111,6 +111,7 @@ class Qwen2MoeMLP(nn.Module):
             )
         self.act_fn = SiluAndMul()
         self.expert_gate = expert_gate
+        self.apply_expert_gate = None
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
@@ -118,6 +119,10 @@ class Qwen2MoeMLP(nn.Module):
         out, _ = self.down_proj(out)
 
         if self.expert_gate is not None:
+            if self.apply_expert_gate is not None:
+                gated = self.apply_expert_gate(x, self.expert_gate.weight, out)
+                if gated is not None:
+                    return gated
             out = F.sigmoid(self.expert_gate(x)[0]) * out
 
         return out

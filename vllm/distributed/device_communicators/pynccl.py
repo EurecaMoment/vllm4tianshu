@@ -176,7 +176,9 @@ class PyNcclCommunicator:
         assert isinstance(device, torch.device)
         self.device = device
         # nccl communicator and stream will use this device
-        with torch.accelerator.device_index(device.index):
+        # The CoreX torch build exposes the CUDA device context manager.
+        device_context = getattr(torch.accelerator, "device_index", torch.cuda.device)
+        with device_context(device.index):
             self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
                 self.world_size, self.unique_id, self.rank
             )

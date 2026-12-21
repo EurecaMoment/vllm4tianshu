@@ -12,6 +12,17 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID, PAD_SLOT_ID
 
+ 
+@triton.jit
+def _no_pdl_intrinsic():
+    tl.static_assert(False, "Programmatic dependent launch is unavailable")
+
+
+_gdc_wait = getattr(tl.extra.cuda, "gdc_wait", _no_pdl_intrinsic)
+_gdc_launch_dependents = getattr(
+    tl.extra.cuda, "gdc_launch_dependents", _no_pdl_intrinsic
+)
+
 
 @triton.jit(do_not_specialize_on_alignment=["num_cache_lines"])
 def _causal_conv1d_fwd_kernel(  # continuous batching
@@ -71,7 +82,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     )  # can be passed via argument if it's not the same as this value
 
     if launch_pdl:
-        tl.extra.cuda.gdc_wait()
+        _gdc_wait()
 
     # one program handles one chunk in a single sequence
     # rather than mixing sequences - to make updating initial_states across sequences efficiently
@@ -85,7 +96,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
 
     if idx_seq == pad_slot_id:
         if launch_pdl:
-            tl.extra.cuda.gdc_launch_dependents()
+            _gdc_launch_dependents()
         return
 
     sequence_start_index = tl.load(query_start_loc_ptr + idx_seq)
@@ -144,7 +155,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
         if conv_states_input_coord == null_block_id:
             # not processing as this is a null block (padding)
             if launch_pdl:
-                tl.extra.cuda.gdc_launch_dependents()
+                _gdc_launch_dependents()
             return
     conv_states_base = (
         conv_states_ptr
@@ -419,7 +430,7 @@ def _causal_conv1d_fwd_kernel(  # continuous batching
     mask_x_1d = idx_feats < dim
 
     if launch_pdl:
-        tl.extra.cuda.gdc_launch_dependents()
+        _gdc_launch_dependents()
 
     for idx_token in range(segment_len):
         acc = acc_preload
@@ -806,13 +817,13 @@ def _causal_conv1d_update_kernel(
     launch_pdl: tl.constexpr,
 ):
     if launch_pdl:
-        tl.extra.cuda.gdc_wait()
+        _gdc_wait()
 
     # ruff: noqa: E501
     idx_seq = tl.program_id(0)
     if idx_seq >= batch:
         if launch_pdl:
-            tl.extra.cuda.gdc_launch_dependents()
+            _gdc_launch_dependents()
         return
 
     # [BLOCK_N,] elements along the feature-dimension (channel)
@@ -835,7 +846,7 @@ def _causal_conv1d_update_kernel(
         if conv_states_input_coord == null_block_id:
             # not processing as this is not the actual sequence
             if launch_pdl:
-                tl.extra.cuda.gdc_launch_dependents()
+                _gdc_launch_dependents()
             return
 
     if IS_VARLEN:
@@ -854,7 +865,7 @@ def _causal_conv1d_update_kernel(
 
     if query_start_index == query_end_index:
         if launch_pdl:
-            tl.extra.cuda.gdc_launch_dependents()
+            _gdc_launch_dependents()
         return
 
     if IS_SPEC_DECODING:
@@ -994,7 +1005,7 @@ def _causal_conv1d_update_kernel(
 
     # STEP 5: compute each token
     if launch_pdl:
-        tl.extra.cuda.gdc_launch_dependents()
+        _gdc_launch_dependents()
 
     for idx_token in tl.range(seqlen):
         acc = acc_preload

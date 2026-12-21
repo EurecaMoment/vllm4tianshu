@@ -203,7 +203,8 @@ def repeated_context_mask(
 @triton.jit
 def _mulhilo32(multiplier: tl.constexpr, value):
     high = tl_math.umulhi(multiplier, value)
-    low = tl.mul(multiplier, value, sanitize_overflow=False)
+    # Unsigned multiplication computes the low word modulo 2**32.
+    low = multiplier * value.to(tl.uint32)
     return high, low
 
 

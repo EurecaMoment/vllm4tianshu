@@ -321,7 +321,7 @@ def _apply_write_kernel(
         # Each write targets a different output tensor (KV cache group);
         # resolve its base pointer and row stride per write.
         group_id = tl.load(write_group_ids_ptr + pid)
-        row_ptr = _load_ptr(output_ptr + group_id, tl.int32)
+        row_ptr = _load_ptr(output_ptr + group_id)
         row_stride = tl.load(output_stride + group_id)
     else:
         row_ptr = output_ptr
@@ -336,7 +336,7 @@ def _apply_write_kernel(
 
 
 @triton.jit
-def _load_ptr(ptr_to_ptr, elem_dtype):
+def _load_ptr(ptr_to_ptr):
     ptr = tl.load(ptr_to_ptr)
-    ptr = tl.cast(ptr, tl.pointer_type(elem_dtype))
+    ptr = tl.cast(ptr, tl.pointer_type(tl.int32))
     return tl.multiple_of(ptr, 16)

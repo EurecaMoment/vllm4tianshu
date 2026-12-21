@@ -1,0 +1,21 @@
+{
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/mtp.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/mtp.py",
+  "/work/upstream/vllm-0.31.0/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/speculator.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/ple.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/mixed-guard/graph_ple.py",
+  "/work/runtime-overlay/vllm_iluvatar/model_executor/gdn_corex43.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/gdn-packed-math/gdn_corex43.py",
+  "/work/runtime-overlay/vllm_iluvatar/__init__.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/plugin_init.py",
+  "/work/upstream/vllm-0.31.0/vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/rejection_sampler_utils.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/attention.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/qsa-verify-parity/attention.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/model_state.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/mixed-guard/graph_model_state.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/qsa_cache.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/mixed-guard/graph_qsa_cache.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/model.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/model.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/indexer_corex43.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/qsa-index-verify-parity/indexer_corex43.py",
+  "/work/runtime-overlay/vllm_iluvatar/distributed/device_communicators/ilu_communicator.py": "qwen4-35b-corex/tp2x4/optimize/ilu_communicator.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/speculative_state.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/prefill-parity/speculative_state.py",
+  "/work/upstream/vllm-0.31.0/vllm/v1/worker/gpu/sample/watermark.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/watermark.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/indexer.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/qsa-index-verify-parity/indexer.py",
+  "/work/upstream/vllm-0.31.0/vllm/model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/gdn-verify-parity/qwen_gdn_linear_attn.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/qsa_corex43.py": "qwen4-35b-corex/tp2x4/optimize/qsa_corex43.py",
+  "/work/upstream/vllm-0.31.0/vllm/v1/worker/gpu/model_runner.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/mixed-guard/graph_model_runner.py",
+  "/work/upstream/vllm-0.31.0/vllm/v1/core/sched/scheduler.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/saturated-queue/scheduler.py"
+}

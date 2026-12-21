@@ -583,6 +583,22 @@ class Scheduler(SchedulerInterface):
         spec = self.vllm_config.speculative_config
         draft_slots = spec.max_num_new_slots_for_drafting if spec is not None else 0
         input_budget = self.scheduler_config.max_num_batched_tokens
+        # Prefill and draft verification use different attention layouts.
+        # The waiting queue can only introduce prefill when there is capacity
+        # for admission. A KV preemption can free capacity during this step,
+        # but the waiting loop below explicitly disallows admission then.
+        if spec is not None and (self.vllm_config.additional_config or {}).get(
+            "corex_qwen4_mtp_separate_verification", False
+        ):
+            has_running_prefill = any(req.is_prefill_chunk for req in self.running)
+            can_admit_waiting = (
+                len(self.running) + self.num_waiting_for_streaming_input
+                < self.max_num_active_reqs
+                and (self.waiting or self.kv_holding_waiting)
+            )
+            if has_running_prefill or can_admit_waiting:
+                for req in self.running:
+                    req.spec_token_ids = []
         if self._pause_state == PauseState.PAUSED_ALL:
             # Do not schedule any requests when paused.
             token_budget = 0

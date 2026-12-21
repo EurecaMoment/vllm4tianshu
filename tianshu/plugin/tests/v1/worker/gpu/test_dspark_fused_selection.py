@@ -1,0 +1,203 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU control-flow checks; native arithmetic/TP are tested separately."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from conftest import requires_corex30
+
+from vllm_iluvatar.v1.worker.gpu.spec_decode.dspark import speculator as impl
+
+
+@pytest.mark.parametrize("arch", ["ivcore30", "ivcore11"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32, torch.float16])
+@pytest.mark.parametrize(
+    "layout", ["dense", "fp32_bias", "broadcast_bias", "strided_bias", "broadcast_base"]
+)
+@pytest.mark.parametrize("confidence", [False, True])
+@pytest.mark.parametrize("full_logits", [False, True])
+def test_sequential_selection_and_fallbacks(
+    monkeypatch, arch, dtype, layout, confidence, full_logits
+):
+    monkeypatch.setattr(impl, "cuda_arch", arch)
+    generator = torch.Generator().manual_seed(73)
+
+    def random(*shape):
+        return torch.randn(*shape, generator=generator).to(dtype)
+
+    embedding, projection, bias_weight = random(31, 8), random(8, 31), random(8, 31)
+    hidden = random(40, 8)
+    fused_calls = []
+    gather_calls = []
+
+    def fused(base, bias, start, valid_cols):
+        # Enforce the native input contract so unsupported layouts must take
+        # the original path, rather than silently passing via this CPU oracle.
+        assert base.shape == bias.shape and base.dtype == bias.dtype
+        assert base.dtype in (torch.bfloat16, torch.float32)
+        assert base.stride(1) == bias.stride(1) == 1
+        assert base.stride(0) >= base.shape[1]
+        assert bias.stride(0) >= bias.shape[1]
+        fused_calls.append(base.shape[0])
+        values, ids = (base + bias)[:, :valid_cols].max(-1)
+        return torch.stack((values.float(), (ids + start).float()), dim=-1)
+
+    monkeypatch.setattr(impl, "_get_add_argmax_pairs", lambda: fused)
+    monkeypatch.setattr(impl, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    def gather(logits, vocab, padding):
+        gather_calls.append(logits.shape[0])
+        return logits[:, :vocab]
+
+    monkeypatch.setattr(impl, "gather_vocab_parallel_logits", gather)
+    monkeypatch.setattr(
+        impl,
+        "vocab_parallel_argmax",
+        lambda x, start, p: x[:, : x.shape[1] - p].argmax(-1) + start,
+    )
+
+    def project(hidden):
+        result = hidden @ projection
+        return result[:1].expand_as(result) if layout == "broadcast_base" else result
+
+    def bias(hidden):
+        result = hidden @ bias_weight
+        if layout == "fp32_bias":
+            return result.float()
+        if layout == "broadcast_bias":
+            return result[:1]
+        if layout == "strided_bias":
+            return torch.stack((result, result), -1).flatten(-2)[:, ::2]
+        return result
+
+    model = SimpleNamespace(
+        prefer_full_gather_for_small_batches=True,
+        compute_draft_logits_local=project,
+        get_draft_vocab_shard=lambda: (0, 0),
+        markov_embed=lambda ids: embedding[ids],
+        markov_bias_local=bias,
+        map_draft_to_target=lambda ids: (ids * 7 + 3) % 31,
+        compute_confidence=lambda h, e: (h.float() + e.float()).sum(-1),
+    )
+
+    def state(local):
+        owner = SimpleNamespace(
+            _draft_topk=None,
+            model=model,
+            num_speculative_steps=5,
+            sample_indices=torch.arange(40),
+            _d2t_scatter_index=None,
+            vocab_size=31,
+            sample_idx_mapping=torch.arange(40),
+            sample_pos=torch.arange(40),
+            use_confidence_head=confidence,
+            input_buffers=SimpleNamespace(input_ids=torch.arange(8)),
+            _anchor_idx=torch.arange(8),
+            draft_logits=torch.empty(0) if full_logits else None,
+            use_local_argmax_reduction=local,
+            draft_tokens=torch.full((8, 5), -7),
+            draft_token_confidence_probs=torch.full((8, 5), -7.0),
+        )
+        owner._sample_logits = lambda logits, *args: model.map_draft_to_target(
+            logits.argmax(-1)
+        )
+        return owner
+
+    control, candidate = state(False), state(True)
+    for requests in [4, 1, 7, 8, 4]:
+        indices = torch.randperm(40, generator=generator)
+        anchors = torch.randperm(8, generator=generator)
+        input_ids = torch.randint(31, (8,), generator=generator)
+        for owner in (control, candidate):
+            owner.sample_indices.copy_(indices)
+            owner._anchor_idx.copy_(anchors)
+            owner.input_buffers.input_ids.copy_(input_ids)
+            prior_gathers = len(gather_calls)
+            impl.sample_sequential(owner, requests, hidden)
+            if arch == "ivcore30" and requests < 8:
+                # Low CQ batches must restore full gather, not merely fall
+                # back from the fused kernel to the old local reduction.
+                assert len(gather_calls) - prior_gathers == 5
+        assert torch.equal(control.draft_tokens, candidate.draft_tokens)
+        assert torch.equal(
+            control.draft_token_confidence_probs, candidate.draft_token_confidence_probs
+        )
+    if layout == "dense" and dtype != torch.float16 and not full_logits:
+        expected = (
+            [8] * 5
+            if arch == "ivcore30"
+            else [4] * 5 + [1] * 5 + [7] * 5 + [8] * 5 + [4] * 5
+        )
+        assert fused_calls == expected
+    if (
+        full_logits
+        or layout in ("strided_bias", "broadcast_base")
+        or dtype == torch.float16
+    ):
+        assert not fused_calls
+
+
+def test_non_v41_small_batch_keeps_local_argmax(monkeypatch):
+    monkeypatch.setattr(impl, "cuda_arch", "ivcore30")
+    monkeypatch.setattr(impl, "_can_use_fused_markov", lambda self: False)
+    calls = []
+
+    def fused(base, bias, start, padding):
+        calls.append(base.shape[0])
+        return torch.ones(base.shape[0], dtype=torch.int64)
+
+    monkeypatch.setattr(impl, "add_bias_vocab_parallel_argmax", fused)
+    model = SimpleNamespace(
+        compute_draft_logits_local=lambda hidden: torch.zeros((len(hidden), 3)),
+        get_draft_vocab_shard=lambda: (0, 0),
+        markov_embed=lambda ids: ids,
+        markov_bias_local=lambda ids: torch.zeros((len(ids), 3)),
+        map_draft_to_target=lambda ids: ids,
+    )
+    state = SimpleNamespace(
+        _draft_topk=None,
+        model=model,
+        num_speculative_steps=1,
+        sample_indices=torch.arange(4),
+        sample_idx_mapping=torch.arange(4),
+        sample_pos=torch.arange(4),
+        _d2t_scatter_index=None,
+        vocab_size=3,
+        use_confidence_head=False,
+        input_buffers=SimpleNamespace(input_ids=torch.zeros(4, dtype=torch.int64)),
+        _anchor_idx=torch.arange(4),
+        draft_logits=None,
+        use_local_argmax_reduction=True,
+        draft_tokens=torch.empty((4, 1), dtype=torch.int64),
+    )
+    impl.sample_sequential(state, 4, torch.zeros((4, 2)))
+    assert calls == [4]
+    assert torch.equal(state.draft_tokens, torch.ones_like(state.draft_tokens))
+
+
+def test_greedy_argmax_with_older_ixformer(monkeypatch):
+    monkeypatch.setattr(impl, "_get_add_argmax_pairs", lambda: None)
+    monkeypatch.setattr(impl, "get_tensor_model_parallel_world_size", lambda: 1)
+    base = torch.tensor([[1, 3, 3, 99], [2, 1, 0, 99]], dtype=torch.bfloat16)
+    actual = impl.add_bias_vocab_parallel_argmax(base, torch.zeros_like(base), 32, 1)
+    assert actual.tolist() == [33, 32]
+
+
+@requires_corex30
+@pytest.mark.parametrize("rows", [1, 8, 17])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_add_bias_argmax_on_strided_logits(monkeypatch, rows, dtype):
+    monkeypatch.setattr(impl, "get_tensor_model_parallel_world_size", lambda: 1)
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    base = torch.randn((rows, 3, 129), generator=generator, device="cuda", dtype=dtype)[
+        :, 1
+    ]
+    bias = torch.randn_like(base)
+    # Highest padded score must be ignored; the first tied valid ID must win.
+    base[:, -1] = 256
+    base[:, 31:33] = 64
+    bias[:, 31:33] = 0
+    actual = impl.add_bias_vocab_parallel_argmax(base, bias, 32768, 1)
+    expected = (base + bias)[:, :-1].argmax(-1) + 32768
+    assert torch.equal(actual, expected)

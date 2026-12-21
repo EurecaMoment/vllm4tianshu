@@ -6,6 +6,17 @@ import torch
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+ 
+@triton.jit
+def _no_pdl_intrinsic():
+    tl.static_assert(False, "Programmatic dependent launch is unavailable")
+
+
+_gdc_wait = getattr(tl.extra.cuda, "gdc_wait", _no_pdl_intrinsic)
+_gdc_launch_dependents = getattr(
+    tl.extra.cuda, "gdc_launch_dependents", _no_pdl_intrinsic
+)
+
 
 @triton.jit
 def _gather_initial_states_kernel(
@@ -26,8 +37,8 @@ def _gather_initial_states_kernel(
     mask = offsets < row_size
 
     if launch_pdl:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
+        _gdc_wait()
+        _gdc_launch_dependents()
 
     has_initial_state = tl.load(
         has_initial_state_ptr + batch_idx * stride_has_initial_state

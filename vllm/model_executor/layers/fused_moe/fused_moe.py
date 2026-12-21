@@ -295,6 +295,16 @@ def fused_moe_kernel_gptq_awq(
 
 
 @triton.jit
+def _unavailable_moe_descriptor(base, shape, strides, block_shape):
+    tl.static_assert(False, "Tensor descriptors are unavailable on this Triton")
+
+
+_moe_make_tensor_descriptor = getattr(
+    tl, "make_tensor_descriptor", _unavailable_moe_descriptor
+)
+
+
+@triton.jit
 def fused_moe_kernel(
     # Pointers to matrices
     a_ptr,
@@ -444,13 +454,13 @@ def fused_moe_kernel(
     if USE_TD:
         # ``tt.descriptor_gather`` requires block_shape[0] == 1 and i32 idx.
         m_td = num_valid_tokens // top_k
-        a_desc = tl.make_tensor_descriptor(
+        a_desc = _moe_make_tensor_descriptor(
             base=a_ptr,
             shape=(m_td, K),
             strides=(stride_am, stride_ak),
             block_shape=(1, BLOCK_SIZE_K),
         )
-        b_desc = tl.make_tensor_descriptor(
+        b_desc = _moe_make_tensor_descriptor(
             base=b_ptr + off_experts * stride_be,
             shape=(N, K),
             strides=(stride_bn, stride_bk),
@@ -779,7 +789,25 @@ def invoke_fused_moe_triton_kernel(
     per_channel_quant: bool,
     block_shape: list[int] | None = None,
     B_bias: torch.Tensor | None = None,
+    corex_route_ids: torch.Tensor | None = None,
 ):
+    legacy_corex = not hasattr(tl, "make_tensor_descriptor")
+    if (
+        legacy_corex
+        and corex_route_ids is not None
+        and A.dtype == B.dtype == C.dtype == torch.bfloat16
+        and A.is_contiguous() and B.is_contiguous() and C.is_contiguous()
+        and A_scale is None and B_scale is None and B_bias is None
+        and topk_weights is not None and topk_weights.is_contiguous()
+    ):
+        from vllm_iluvatar.model_executor.moe_project_corex43 import project
+
+        project(
+            A, B, C, topk_weights, sorted_token_ids, expert_ids,
+            num_tokens_post_padded, mul_routed_weight, top_k,
+            config["BLOCK_SIZE_M"],
+        )
+        return
     assert topk_weights is not None or not mul_routed_weight
     assert topk_weights is None or topk_weights.stride(1) == 1
     assert sorted_token_ids is None or sorted_token_ids.stride(0) == 1
@@ -795,7 +823,7 @@ def invoke_fused_moe_triton_kernel(
     warn_if_moe_use_td_ineffective("TRITON", is_quantized=is_quantized)
 
     # TD path is unvalidated under quantization; fall back to the pointer path.
-    use_td = resolve_moe_use_td() and not is_quantized
+    use_td = not legacy_corex and resolve_moe_use_td() and not is_quantized
     if use_td:
         # The TD path builds a tensor descriptor inside the kernel, which
         # requires a PyTorch-backed scratch allocator to be registered

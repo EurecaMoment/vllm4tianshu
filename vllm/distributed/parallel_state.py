@@ -40,7 +40,13 @@ from unittest.mock import patch
 import torch
 import torch.distributed
 import torch.distributed._functional_collectives as funcol
-import torch.distributed._symmetric_memory
+try:
+    import torch.distributed._symmetric_memory
+except ImportError:
+    # CoreX PyTorch does not expose this optional collective backend.
+    _HAS_SYMMETRIC_MEMORY = False
+else:
+    _HAS_SYMMETRIC_MEMORY = True
 from torch.distributed import Backend, ProcessGroup, Store
 
 import vllm.envs as envs
@@ -376,6 +382,8 @@ def patched_fused_scaled_matmul_reduce_scatter(
     out_dtype: torch.dtype | None = None,
     use_fast_accum: bool = False,
 ) -> torch.Tensor:
+    if not _HAS_SYMMETRIC_MEMORY:
+        raise RuntimeError("Symmetric-memory matmul requires a supported PyTorch build")
     return torch.ops.symm_mem.fused_scaled_matmul_reduce_scatter(
         A,
         B,

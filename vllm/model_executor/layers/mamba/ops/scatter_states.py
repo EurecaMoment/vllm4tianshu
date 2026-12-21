@@ -14,6 +14,17 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
+ 
+@triton.jit
+def _no_pdl_intrinsic():
+    tl.static_assert(False, "Programmatic dependent launch is unavailable")
+
+
+_gdc_wait = getattr(tl.extra.cuda, "gdc_wait", _no_pdl_intrinsic)
+_gdc_launch_dependents = getattr(
+    tl.extra.cuda, "gdc_launch_dependents", _no_pdl_intrinsic
+)
+
 
 @triton.jit
 def _scatter_states_kernel(
@@ -33,8 +44,8 @@ def _scatter_states_kernel(
     mask = offsets < row_size
 
     if launch_pdl:
-        tl.extra.cuda.gdc_wait()
-        tl.extra.cuda.gdc_launch_dependents()
+        _gdc_wait()
+        _gdc_launch_dependents()
 
     state_idx = tl.load(indices_ptr + batch_idx * stride_indices).to(tl.int64)
     values = tl.load(src_ptr + batch_idx * stride_src_batch + offsets, mask=mask)

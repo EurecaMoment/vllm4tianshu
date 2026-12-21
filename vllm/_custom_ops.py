@@ -2157,6 +2157,11 @@ def moe_sum(
     topk_ids: torch.Tensor | None = None,
     expert_map: torch.Tensor | None = None,
 ):
+    if input.is_cuda and not hasattr(torch.ops._moe_C, "moe_sum"):
+        from vllm_iluvatar.model_executor.moe_corex43 import reduce
+
+        reduce(input, output, topk_ids, expert_map)
+        return
     torch.ops._moe_C.moe_sum(input, output, topk_ids, expert_map)
 
 
@@ -2170,6 +2175,12 @@ def moe_align_block_size(
     expert_map: torch.Tensor | None = None,
     scatter_idx: torch.Tensor | None = None,
 ) -> None:
+    if topk_ids.is_cuda and not hasattr(torch.ops._moe_C, "moe_align_block_size"):
+        from vllm_iluvatar.model_executor.moe_corex43 import align
+
+        align(topk_ids, num_experts, block_size, sorted_token_ids, experts_ids,
+              num_tokens_post_pad, expert_map, scatter_idx)
+        return
     if current_platform.is_xpu():
         if scatter_idx is not None:
             raise NotImplementedError("scatter_idx is not supported on XPU")

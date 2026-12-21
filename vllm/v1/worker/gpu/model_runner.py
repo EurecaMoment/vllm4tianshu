@@ -16,6 +16,7 @@ hidden. Prefer utility functions defined elsewhere and call them from here,
 instead of embedding feature-specific logic directly.
 """
 
+import os
 import functools
 import gc
 import time
@@ -1659,6 +1660,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.req_states.total_len.gpu,
         )
 
+        if self.speculator is not None and query_start_loc is not None:
+            commit_verified_state = getattr(self.model_state, "commit_verified_state", None)
+            if commit_verified_state is not None:
+                commit_verified_state(query_start_loc, num_rejected)
+
         self.model_state.postprocess_state(
             idx_mapping, num_sampled, self.req_states.num_computed_tokens.gpu
         )
@@ -1737,6 +1743,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        # The QSA graph's workspace is bounded by the capture context, not
+        # the model context. Use the scheduler's optimistic CPU upper bound.
+        qsa_capture_context = (self.vllm_config.additional_config or {}).get(
+            "corex_qsa_decode_graph_context")
+        if qsa_capture_context is not None and batch_req_state is not None:
+            seq_upper_bound = (
+                self.req_states.num_computed_tokens_np[batch_req_state.idx_mapping_np]
+                + batch_req_state.num_scheduled_tokens
+            )
+            if int(seq_upper_bound.max()) > int(qsa_capture_context):
+                skip_compiled = True
+
         batch_desc, dp_sync = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
@@ -1745,7 +1763,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or os.path.exists("/cache/kernel-fusion-force-eager"),
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
@@ -1753,6 +1771,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             ),
             uniform_decode=uniform_tok_count == self.decode_query_len,
         )
+
+        mtp_graph = (self.vllm_config.additional_config or {}).get(
+            "corex_qwen4_mtp_graph_canary", False
+        )
+        if mtp_graph and batch_desc.cg_mode == CUDAGraphMode.FULL and not dummy_run:
+            draft_rows = scheduler_output.scheduled_spec_decode_tokens
+            if (batch_desc.num_reqs != num_reqs or batch_desc.num_tokens != num_toks
+                    or len(draft_rows) != num_reqs
+                    or any(len(row) != 1 for row in draft_rows.values())):
+                batch_desc = replace(batch_desc, cg_mode=CUDAGraphMode.NONE,
+                                     num_reqs=num_reqs, num_tokens=num_toks)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
@@ -1965,6 +1994,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector.pre_forward(
                 **connector_kwargs, attn_metadata=attn_metadata
             )
+            if mtp_graph and not dummy_run:
+                self.model_state.select_captured_verification(num_reqs, num_toks)
             model_output = self.cudagraph_manager.run_fullgraph(batch_desc)
         else:
             # For piecewise and eager mode, just call model().

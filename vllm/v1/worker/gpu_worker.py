@@ -367,8 +367,12 @@ class Worker(WorkerBase):
     @contextmanager
     def _scoped_allocator_max_split(self, max_split_size_mb: int):
         """Limit CUDA/ROCm allocator splitting, restoring settings on exit."""
+        set_settings = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+        # The legacy CUDA allocator rejects the scoped 1 MiB setting.
+        # Keep its existing split policy when the modern API is unavailable.
         if (
-            not current_platform.is_cuda_alike()
+            set_settings is None
+            or not current_platform.is_cuda_alike()
             or torch.cuda.memory.get_allocator_backend() != "native"
         ):
             yield
@@ -388,10 +392,10 @@ class Worker(WorkerBase):
         if prefix:
             settings = f"{prefix},{settings}"
         try:
-            torch._C._accelerator_setAllocatorSettings(settings)
+            set_settings(settings)
             yield
         finally:
-            torch._C._accelerator_setAllocatorSettings(original_settings)
+            set_settings(original_settings)
 
     @instrument(span_name="Init device")
     def init_device(self):

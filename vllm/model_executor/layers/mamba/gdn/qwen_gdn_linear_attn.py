@@ -115,6 +115,8 @@ def _resolve_gdn_prefill_backend(
     )
     backend = str(backend_cfg).strip().lower()
 
+    if backend == "corex43":
+        return backend, "corex43"
     if not current_platform.is_cuda():
         return backend, "triton"
 
@@ -173,6 +175,7 @@ def _log_gdn_backend_decision(
         "flashinfer": "FlashInfer",
         "cutedsl": "CuteDSL",
         "triton": "Triton/FLA",
+        "corex43": "CoreX 4.3 recurrent Triton",
     }[active_backend]
     logger.info_once(
         "Using %s GDN prefill kernel (requested=%s, head_k_dim=%s).",
@@ -259,6 +262,8 @@ class ChunkGatedDeltaRule(CustomOp):
             self._forward_method = self.forward_cuda
         elif active_backend == "cutedsl":
             self._forward_method = self.forward_cutedsl
+        elif active_backend == "corex43":
+            self._forward_method = self.forward_corex43
         else:
             self._forward_method = self.forward_native
 
@@ -293,6 +298,16 @@ class ChunkGatedDeltaRule(CustomOp):
             co_flat = core_attn_out.reshape(-1)
             co_flat[: o_flat.numel()].copy_(o_flat)
         return o, final_state
+
+    def forward_corex43(
+        self, q, k, v, g, beta, initial_state, output_final_state,
+        cu_seqlens=None, chunk_indices=None, chunk_offsets=None,
+        use_qk_l2norm_in_kernel=True, core_attn_out=None,
+    ):
+        from vllm_iluvatar.model_executor.gdn_corex43 import prefill
+
+        return prefill(q, k, v, g, beta, initial_state, output_final_state,
+                       cu_seqlens, use_qk_l2norm_in_kernel, core_attn_out)
 
     def forward_native(
         self,
@@ -509,6 +524,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.chunk_gated_delta_rule = ChunkGatedDeltaRule()
         self.gdn_prefill_backend = self.chunk_gated_delta_rule.gdn_prefill_backend
         self._prefill_kernels_warmed_up = False
+        self._use_corex_mtp_verifier = (
+            self.gdn_prefill_backend == "corex43"
+            and vllm_config.speculative_config is not None
+            and (vllm_config.additional_config or {}).get(
+                "corex_qwen4_mtp_gdn_verifier", False
+            )
+        )
         self.enable_packed_recurrent_decode = (
             envs.VLLM_ENABLE_FLA_PACKED_RECURRENT_DECODE
         )
@@ -1380,7 +1402,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         else:
             mixed_qkv_non_spec = None
 
-        query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
+        use_corex_verifier = (
+            self._use_corex_mtp_verifier and spec_sequence_masks is not None
+        )
+        if use_corex_verifier:
+            q_dim = self.key_dim // self.tp_size
+            v_dim = self.value_dim // self.tp_size
+            q, k, v = mixed_qkv_spec.split((q_dim, q_dim, v_dim), dim=-1)
+            query_spec = q.unflatten(-1, (-1, self.head_k_dim)).unsqueeze(0)
+            key_spec = k.unflatten(-1, (-1, self.head_k_dim)).unsqueeze(0)
+            value_spec = v.unflatten(-1, (-1, self.head_v_dim)).unsqueeze(0)
+        else:
+            query_spec, key_spec, value_spec = self.rearrange_mixed_qkv(mixed_qkv_spec)
 
         # Split mixed non-spec-decode+prefill to process independently
         split_non_spec = (
@@ -1442,8 +1475,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 2. Recurrent attention
 
+        direct_spec_output = use_corex_verifier and mixed_qkv_non_spec is None
         # 2.1: Process the multi-query part
-        if spec_sequence_masks is not None:
+        if use_corex_verifier:
+            from vllm_iluvatar.model_executor.gdn_corex43 import verify
+
+            logger.info_once("Using CoreX target GDN recurrence for MTP verification.")
+            core_attn_out_spec, last_recurrent_state = verify(
+                self.A_log, a_spec, b_spec, self.dt_bias,
+                query_spec, key_spec, value_spec, ssm_state,
+                spec_query_start_loc[:attn_metadata.num_spec_decodes + 1],
+                spec_state_indices_tensor, num_accepted_tokens,
+                out=core_attn_out[:num_actual_tokens].unsqueeze(0)
+                if direct_spec_output else None,
+            )
+        elif spec_sequence_masks is not None:
             core_attn_out_spec, last_recurrent_state = (
                 fused_sigmoid_gating_delta_rule_update(
                     A_log=self.A_log,
@@ -1558,7 +1604,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 0, non_spec_token_indx, core_attn_out_non_spec.squeeze(0)
             )
         elif spec_sequence_masks is not None:
-            core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
+            if not direct_spec_output:
+                core_attn_out[:num_actual_tokens] = core_attn_out_spec.squeeze(0)
         else:
             core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
 

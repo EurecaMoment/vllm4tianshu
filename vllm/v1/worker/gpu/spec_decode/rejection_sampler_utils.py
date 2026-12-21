@@ -568,6 +568,10 @@ def _rejection_kernel(
         if verifying:
             pos = tl.load(pos_ptr + logit_idx)
             u = tl_rand32(seed, pos, includes_zero=False)
+            # CoreX Triton returns a one-element block for this scalar draw.
+            # Keep acceptance predicates and loop-carried state scalar.
+            if len(u.shape) == 1:
+                u = tl.sum(u, axis=0)
             if is_greedy:
                 # Greedy sampling. Accept IFF draft matches target argmax.
                 # NOTE: Target argmax is stored directly so that resampling
@@ -666,7 +670,7 @@ def _rejection_kernel(
                 tl.store(sampled_ptr + req_idx * sampled_stride + i, draft_sampled)
 
     tl.store(rejected_steps_ptr + req_idx, accepted_length)
-    if USE_BLOCK_VERIFICATION and not is_greedy and accepted_length < num_draft_tokens:
+    if USE_BLOCK_VERIFICATION and ((not is_greedy) and accepted_length < num_draft_tokens):
         # Compute the target and draft log exponential sums for the
         # rejected token.
         rejected_idx = start_idx + accepted_length

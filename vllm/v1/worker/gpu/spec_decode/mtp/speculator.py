@@ -3,14 +3,30 @@
 
 import torch.nn as nn
 
+from vllm.config.compilation import CUDAGraphMode
+
+from vllm.logger import init_logger
+
 from vllm.v1.worker.gpu.spec_decode.autoregressive.speculator import (
     AutoRegressiveSpeculator,
 )
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
 
 
+logger = init_logger(__name__)
+
+
 class MTPSpeculator(AutoRegressiveSpeculator):
     share_mtp_topk_indices: bool = False
+
+    def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
+        if (self.vllm_config.additional_config or {}).get(
+            "corex_qwen4_mtp_graph_canary", False
+        ):
+            # First validate capture of the target verifier. The drafter's
+            # attention/workspace buffers are managed independently.
+            cudagraph_mode = CUDAGraphMode.NONE
+        super().init_cudagraph_manager(cudagraph_mode)
 
     def load_draft_model(
         self,
@@ -18,6 +34,22 @@ class MTPSpeculator(AutoRegressiveSpeculator):
         target_attn_layer_names: set[str],
     ) -> nn.Module:
         draft_model = load_eagle_model(target_model, self.vllm_config)
+        draft_cls = type(draft_model)
+        if self.vllm_config.additional_config.get("corex_qwen4_mtp_canary"):
+            if draft_cls.__module__ != "vllm_iluvatar.models.qwen4_exp.mtp":
+                raise RuntimeError(
+                    f"CoreX Qwen4 MTP requires its native draft, got "
+                    f"{draft_cls.__module__}.{draft_cls.__name__}"
+                )
+            logger.info("Loaded CoreX Qwen4 draft: %s.%s",
+                        draft_cls.__module__, draft_cls.__name__)
+        set_verification_slots = getattr(
+            draft_model.model, "set_verification_slots", None
+        )
+        if set_verification_slots is not None:
+            # The generic drafter writes the index mapping in place before
+            # proposal. Both initial and autoregressive calls see this buffer.
+            set_verification_slots(self.idx_mapping)
         spec_config = self.vllm_config.speculative_config
         draft_hf_config = (
             spec_config.draft_model_config.hf_config

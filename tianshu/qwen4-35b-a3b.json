@@ -1,0 +1,73 @@
+{
+  "served-model-name": "Qwen4-35B-A3B",
+  "host": "127.0.0.1",
+  "port": 18038,
+  "dtype": "bfloat16",
+  "tensor-parallel-size": 2,
+  "pipeline-parallel-size": 1,
+  "max-model-len": 262144,
+  "max-num-seqs": 16,
+  "max-num-batched-tokens": 4096,
+  "gpu-memory-utilization": 0.92,
+  "kv-cache-dtype": "bfloat16",
+  "enable-prefix-caching": false,
+  "mamba-cache-mode": "none",
+  "enable-chunked-prefill": true,
+  "compilation-config": {
+    "mode": 0,
+    "cudagraph_mode": "FULL_DECODE_ONLY",
+    "cudagraph_capture_sizes": [
+      2,
+      4,
+      8,
+      16,
+      32
+    ],
+    "max_cudagraph_capture_size": 32
+  },
+  "enable-auto-tool-choice": true,
+  "reasoning-parser": "qwen3",
+  "tool-call-parser": "qwen3_coder",
+  "additional-config": {
+    "ilu_compute": {
+      "linear": {
+        "native_backend": "original"
+      },
+      "moe": {
+        "mode": "original"
+      },
+      "ple": {
+        "backend": "original",
+        "storage": "pinned_host"
+      }
+    },
+    "gdn_prefill_backend": "corex43",
+    "corex_qsa_decode_graph_context": 8192,
+    "corex_qsa_upstream_prefill": true,
+    "corex_qwen4_mtp_canary": true,
+    "corex_qwen4_mtp_prefill_parity": {
+      "qsa": true,
+      "ple": true,
+      "log_batches": false
+    },
+    "corex_qsa_serial_verify_reduction": true,
+    "corex_qsa_serial_verify_topk": true,
+    "corex_qsa_serial_verify_index_logits": true,
+    "corex_qwen4_mtp_gdn_verifier": true,
+    "corex_qwen4_mtp_separate_verification": true,
+    "corex_qwen4_mtp_graph_canary": true
+  },
+  "mamba-ssm-cache-dtype": "float32",
+  "enforce-eager": false,
+  "disable-custom-all-reduce": true,
+  "mm-encoder-attn-backend": "TORCH_SDPA",
+  "cudagraph-metrics": true,
+  "kernel-config": {
+    "enable_jit_warmup": false
+  },
+  "speculative-config": {
+    "method": "mtp",
+    "num_speculative_tokens": 1,
+    "max_model_len": 262144
+  }
+}
