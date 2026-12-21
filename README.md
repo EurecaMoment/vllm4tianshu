@@ -1,3 +1,7 @@
+# Tianshu Qwen4 adaptation
+
+This fork contains the CoreX 4.3 BF16 Qwen4-35B-A3B runtime on the `qwen4-35b-a3b` branch. See [the Tianshu build and serving guide](tianshu/README.md). The upstream vLLM documentation follows.
+
 <!-- markdownlint-disable MD001 MD041 -->
 <p align="center">
   <picture>
