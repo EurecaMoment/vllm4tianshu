@@ -10,5 +10,5 @@ export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export VLLM_ILU_FORCE_NCCL_COMM=1
 export VLLM_TUNED_CONFIG_FOLDER="$here/moe-configs"
 exec python3 -m vllm.entrypoints.cli.main serve "$model" \
-    --config "$here/qwen4-35b-a3b.json" --no-enable-prefix-caching \
+    --config "$here/qwen4-35b-a3b.yaml" --no-enable-prefix-caching \
     --no-async-scheduling "$@"

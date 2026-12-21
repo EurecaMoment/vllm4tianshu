@@ -1,5 +1,10 @@
 import torch
-from indexer_corex43 import qwen_qsa_indexer_topk_expand
+from vllm_iluvatar.models.qwen4_exp.indexer_corex43 import (
+    qwen_qsa_build_metadata,
+    qwen_qsa_indexer_mqa_logits,
+    qwen_qsa_indexer_topk_expand,
+)
+from vllm_iluvatar.models.qwen4_exp.qsa_topk_corex43 import select_bf16_qsa_blocks
 
 def verify(contexts, cols):
     device = "cuda"
@@ -23,8 +28,6 @@ def verify(contexts, cols):
 torch.manual_seed(42)
 verify([0, 1, 3], 0)
 verify([0, 1, 3, 4, 6, 11, 12, 19, 32, 39], 10)
-
-from indexer_corex43 import qwen_qsa_indexer_mqa_logits
 
 def verify_logits():
     device = "cuda"
@@ -50,8 +53,6 @@ def verify_logits():
 
 verify_logits()
 
-from indexer_corex43 import qwen_qsa_build_metadata
-
 def verify_metadata():
     device = "cuda"
     qs = torch.tensor([0, 3, 5], device=device, dtype=torch.int32)
@@ -68,3 +69,19 @@ def verify_metadata():
     print("chunked-prefill QSA metadata, compressed slots and padded rows match", flush=True)
 
 verify_metadata()
+
+def verify_prefill_topk_order():
+    device = "cuda"
+    for width in (8192, 9203, 65528):
+        scores = torch.randn(8, width, device=device, dtype=torch.bfloat16)
+        scores.relu_()
+        scores[0, ::7] = 12  # Ties straddle the selection boundary.
+        scores[1, 321:] = -float("inf")
+        scores[2, ::17] = float("nan")
+        expected = scores.topk(512, dim=-1).indices
+        actual = select_bf16_qsa_blocks(scores, 512)
+        assert torch.equal(expected, actual), f"Ordered TopK differs at width {width}"
+    print("long BF16 TopK preserves ordered ties, masks and NaNs", flush=True)
+
+
+verify_prefill_topk_order()

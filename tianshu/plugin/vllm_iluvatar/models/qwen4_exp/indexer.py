@@ -17,7 +17,9 @@ from vllm.model_executor.layers.quantization import QuantizationConfig
 
 from .config import Qwen4ExpTextConfig
 from .indexer_corex43 import (
+    can_use_native_single_prefill,
     qwen_qsa_indexer_mqa_logits,
+    qwen_qsa_indexer_prefill_topk_expand,
     qwen_qsa_indexer_topk_expand,
 )
 from .qsa_multimodal_rope import pool_paged_keys, rotate_qsa, store_compressed_keys
@@ -89,6 +91,9 @@ class QSAIndexer(nn.Module):
         # while continuing to update the QSA side cache.
         self.skip_topk = False
         options = vllm_config.additional_config or {}
+        self.compact_native_prefill = bool(
+            options.get("corex_qsa_compact_native_prefill", False)
+        )
         self.serial_verify_topk = bool(options.get("corex_qsa_serial_verify_topk", False))
         self.serial_verify_index_logits = bool(
             options.get("corex_qsa_serial_verify_index_logits", False)
@@ -205,6 +210,24 @@ class QSAIndexer(nn.Module):
                 logits_ws, req_ws, vis_ws = self._ensure_workspace(
                     q.device, t, chunk.max_context_len
                 )
+                compact = (
+                    self.compact_native_prefill
+                    and not logits_options
+                    and not any(verify for _, _, verify in spans)
+                    and logits_ws.stride(1) == 1
+                    and can_use_native_single_prefill(
+                        q[sl], cache, chunk.cu_seqlens_q, chunk.valid_lens,
+                        req_ws, vis_ws, chunk.max_context_len,
+                    )
+                )
+                if compact:
+                    # Reuse the contiguous backing slab, changing only this
+                    # chunk's logical row stride to match masked_fill's result.
+                    logits_ws = logits_ws.as_strided(
+                        (t, chunk.max_context_len), (chunk.max_context_len, 1)
+                    )
+                if compact:
+                    logits_options["grouped_prefill_keys"] = True
                 if chunk.max_context_len > 0:
                     logits = qwen_qsa_indexer_mqa_logits(
                         q[sl],
@@ -224,6 +247,12 @@ class QSAIndexer(nn.Module):
                     )
                 else:
                     logits = logits_ws[:t]
+                if compact:
+                    qwen_qsa_indexer_prefill_topk_expand(
+                        logits, chunk.valid_lens, pos[sl], seq_lens, t2r[sl],
+                        self.token_topk, self.compress_ratio, out[sl],
+                    )
+                    continue
                 topk_spans = spans if self.serial_verify_topk else ()
                 if not any(verify for _, _, verify in topk_spans):
                     topk_spans = ((0, t, False),)

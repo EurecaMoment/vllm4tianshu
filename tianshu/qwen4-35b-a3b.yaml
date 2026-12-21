@@ -44,6 +44,7 @@
     "gdn_prefill_backend": "corex43",
     "corex_qsa_decode_graph_context": 8192,
     "corex_qsa_upstream_prefill": true,
+    "corex_qsa_compact_native_prefill": true,
     "corex_qwen4_mtp_canary": true,
     "corex_qwen4_mtp_prefill_parity": {
       "qsa": true,

@@ -3,6 +3,11 @@
 import torch
 import triton
 import triton.language as tl
+from vllm.logger import init_logger
+
+from .qsa_topk_corex43 import select_bf16_qsa_blocks
+
+logger = init_logger(__name__)
 
 
 def qwen_qsa_indexer_topk_expand(
@@ -45,6 +50,68 @@ def qwen_qsa_indexer_topk_expand(
         tail = tail.masked_fill(tail >= selected_tokens[:, None], -1)
         output.scatter_(1, destination.long(), tail.to(output.dtype))
     return output
+
+
+@triton.jit(do_not_specialize=["CONTEXT"])
+def _expand_prefill_topk(
+    BEST, VALID, POS, SEQ, REQUEST, OUT,
+    CONTEXT, COLUMNS: tl.constexpr,
+    OUT_ROWS: tl.constexpr, OUT_COLS: tl.constexpr,
+    WIDTH: tl.constexpr, GROUP: tl.constexpr, TILE: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.program_id(1) * TILE + tl.arange(0, TILE)
+    complete = tl.maximum(0, tl.minimum(tl.load(VALID + row), CONTEXT))
+    position = tl.load(POS + row)
+    length = tl.load(SEQ + tl.load(REQUEST + row))
+    visible = tl.minimum(position + 1, length)
+    pick = col // GROUP
+    best = tl.load(BEST + row * COLUMNS + pick, pick < COLUMNS, other=-1)
+    logical = tl.where(
+        (best >= 0) & (best < complete), best * GROUP + col % GROUP, -1
+    )
+    tail = tl.minimum(complete, COLUMNS) * GROUP
+    tail_token = tl.maximum(visible, 0) // GROUP * GROUP + col - tail
+    logical = tl.where(
+        (col >= tail) & (col < tail + GROUP - 1),
+        tl.where(tail_token < visible, tail_token, -1),
+        logical,
+    )
+    tl.store(OUT + row * OUT_ROWS + col * OUT_COLS, logical, col < WIDTH)
+
+
+def qwen_qsa_indexer_prefill_topk_expand(
+    scores, valid_lens, positions, seq_lens, token_to_req,
+    token_budget, compression, output,
+):
+    """Select native scores with prewritten -inf padding, then expand KV rows."""
+    columns = min(scores.shape[1], token_budget // compression)
+    if columns == 512 and 8192 <= scores.shape[1] <= 65536:
+        logger.info_once("CoreX BF16 radix QSA TopK active for long prefill")
+        best = select_bf16_qsa_blocks(scores, columns)
+    else:
+        best = scores.topk(columns, dim=-1).indices
+    _expand_prefill_topk[(scores.shape[0], triton.cdiv(output.shape[1], 256))](
+        best, valid_lens.contiguous(), positions.contiguous(),
+        seq_lens.contiguous(), token_to_req.contiguous(), output,
+        scores.shape[1], columns, *output.stride(), output.shape[1], compression,
+        256, num_warps=4,
+    )
+    return output
+
+
+def can_use_native_single_prefill(
+    query, cache, query_starts, valid_lens, req_ids, vis_cap, max_context_len,
+):
+    return (
+        query.shape[0] >= 256
+        and max_context_len >= 1024
+        and query_starts.numel() == 2
+        and query.dtype == cache.dtype == torch.bfloat16
+        and valid_lens.is_contiguous()
+        and req_ids.is_contiguous()
+        and vis_cap.is_contiguous()
+    )
 
 
 @triton.jit
@@ -173,10 +240,63 @@ def _index_logits_single_prefill(
              (rows[:, None] < ROWS) & (columns[None, :] < CONTEXT))
 
 
+@triton.jit(do_not_specialize=["ROWS", "CONTEXT", "OS0"])
+def _index_logits_single_prefill_q4_grouped(
+    Q, CACHE, TABLE, VISIBLE, OUT, OUT_REQ, OUT_VIS,
+    ROWS, CONTEXT, PAGES: tl.constexpr,
+    TABLE_WIDTH: tl.constexpr, PAGE_SIZE: tl.constexpr,
+    QS0: tl.constexpr, QS1: tl.constexpr, QS2: tl.constexpr,
+    TS1: tl.constexpr, CS0: tl.constexpr, CS1: tl.constexpr,
+    OS0, OS1: tl.constexpr, HEADS: tl.constexpr,
+    WIDTH: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    tl.static_assert(HEADS == 4)
+    rows = tl.program_id(0) * BM + tl.arange(0, BM)
+    column_tile = tl.program_id(1)
+    columns = column_tile * BN + tl.arange(0, BN)
+    visible = tl.minimum(tl.load(VISIBLE + rows, rows < ROWS, 0), CONTEXT)
+    if column_tile == 0:
+        tl.store(OUT_REQ + rows, 0, rows < ROWS)
+        tl.store(OUT_VIS + rows, visible, rows < ROWS)
+
+    maximum_visible = tl.max(visible, 0)
+    scores = tl.zeros((BM, BN), tl.float32)
+    live = columns < maximum_visible
+    if column_tile * BN < maximum_visible:
+        logical_page = columns // PAGE_SIZE
+        page = tl.load(TABLE + logical_page * TS1, live & (logical_page < TABLE_WIDTH), -1)
+        live &= (page >= 0) & (page < PAGES)
+        base = page.to(tl.int64) * CS0 + (columns % PAGE_SIZE) * CS1
+        dims = tl.arange(0, BK)
+        dot0 = tl.zeros((BM, BN), tl.float32)
+        dot1 = tl.zeros((BM, BN), tl.float32)
+        dot2 = tl.zeros((BM, BN), tl.float32)
+        dot3 = tl.zeros((BM, BN), tl.float32)
+        for part in range(triton.cdiv(WIDTH, BK)):
+            k = part * BK + dims
+            qptr = Q + rows[:, None] * QS0 + k[None, :] * QS2
+            qmask = (rows[:, None] < ROWS) & (k[None, :] < WIDTH)
+            key = tl.load(CACHE + base[None, :] + k[:, None],
+                          live[None, :] & (k[:, None] < WIDTH), 0)
+            dot0 += tl.dot(tl.load(qptr, qmask, 0), key)
+            dot1 += tl.dot(tl.load(qptr + QS1, qmask, 0), key)
+            dot2 += tl.dot(tl.load(qptr + 2 * QS1, qmask, 0), key)
+            dot3 += tl.dot(tl.load(qptr + 3 * QS1, qmask, 0), key)
+        scores += tl.maximum(dot0, 0.0)
+        scores += tl.maximum(dot1, 0.0)
+        scores += tl.maximum(dot2, 0.0)
+        scores += tl.maximum(dot3, 0.0)
+    scores *= WIDTH ** -0.5
+    valid = live[None, :] & (columns[None, :] < visible[:, None])
+    tl.store(OUT + rows[:, None] * OS0 + columns[None, :] * OS1,
+             tl.where(valid, scores, -float("inf")),
+             (rows[:, None] < ROWS) & (columns[None, :] < CONTEXT))
+
+
 def qwen_qsa_indexer_mqa_logits(
     query, cu_seqlens_q, cu_seqlens_kv, cache, block_table, valid_lens, *,
     logits, max_q_len, max_kv_len, max_context_len, req_ids, vis_cap, backend=None,
-    serial_decode_rows=(),
+    serial_decode_rows=(), grouped_prefill_keys=False,
 ):
     rows, heads, width = query.shape
     pages, page_size, kv_heads, cache_width = cache.shape
@@ -191,13 +311,21 @@ def qwen_qsa_indexer_mqa_logits(
             previous_end = end
     full_serial_decode = serial_decode_rows == ((0, rows),)
     # Reuse compressed K across query rows once the index window is large.
-    if (not full_serial_decode and rows >= 256 and max_context_len >= 1024 and cu_seqlens_q.numel() == 2
-            and query.dtype == cache.dtype == torch.bfloat16
-            and valid_lens.is_contiguous() and req_ids.is_contiguous() and vis_cap.is_contiguous()):
+    if not full_serial_decode and can_use_native_single_prefill(
+        query, cache, cu_seqlens_q, valid_lens, req_ids, vis_cap, max_context_len,
+    ):
         block_rows, block_columns = 16, 32
-        _index_logits_single_prefill[(triton.cdiv(rows, block_rows),
+        kernel = _index_logits_single_prefill
+        score_storage = logits
+        if grouped_prefill_keys and heads == 4 and width == 128 and logits.is_contiguous():
+            logger.info_once("CoreX grouped QSA key loads active for single prefill")
+            kernel = _index_logits_single_prefill_q4_grouped
+            # Keep the logical row stride explicit. Passing the backing tensor
+            # as a vector avoids CoreX specializing on its 2-D stride hint.
+            score_storage = logits.view(-1)
+        kernel[(triton.cdiv(rows, block_rows),
                                       triton.cdiv(max_context_len, block_columns))](
-            query, cache, block_table, valid_lens, logits, req_ids, vis_cap,
+            query, cache, block_table, valid_lens, score_storage, req_ids, vis_cap,
             rows, max_context_len, pages, block_table.shape[1], page_size,
             *query.stride(), block_table.stride(1), *cache.stride()[:2],
             *logits.stride(), heads, width, block_rows, block_columns, 32, num_warps=4,
