@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Expand the visible compressed QSA blocks to request-relative KV rows."""
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -8,6 +10,58 @@ from vllm.logger import init_logger
 from .qsa_topk_corex43 import select_bf16_qsa_blocks
 
 logger = init_logger(__name__)
+_DYNAMIC_STABLE_TOPK = os.environ.get("BENCHFORGE_COREX_QSA_DYNAMIC_STABLE_TOPK") == "1"
+
+
+@triton.jit
+def _write_stable_decode_groups(
+    LOGITS, OUT, row, complete, tail_start, selected, tail_dest,
+    LS0: tl.constexpr, LS1: tl.constexpr, OS0: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    col = tl.arange(0, BLOCK)
+    bits = tl.load(LOGITS + row * LS0 + col * LS1, col < complete, 0)
+    bits = bits.to(tl.int16, bitcast=True).to(tl.int32)
+    keys = (bits << 11) | (2047 - col)
+    keys = tl.where(col < complete, keys, -1)
+    ordered = tl.sort(keys, descending=True)
+    logical_group = 2047 - (ordered & 2047)
+
+    offset = tl.arange(0, 4)
+    destination = col[:, None] * 4 + offset[None, :]
+    result = tl.where(ordered[:, None] != -1, logical_group[:, None] * 4 + offset[None, :], -1)
+    tail_offset = destination - tail_dest
+    tail_token = tail_start + tail_offset
+    use_tail = (tail_offset >= 0) & (tail_offset < 3)
+    result = tl.where(use_tail, tl.where(tail_token < selected, tail_token, -1), result)
+    tl.store(OUT + row * OS0 + destination, result, col[:, None] < 512)
+
+
+@triton.jit
+def _dynamic_stable_decode_topk(
+    LOGITS, VALID, POSITIONS, SEQ_LENS, TOKEN_TO_REQ, OUT,
+    LS0: tl.constexpr, LS1: tl.constexpr, VS0: tl.constexpr, PS0: tl.constexpr,
+    SS0: tl.constexpr, RS0: tl.constexpr, OS0: tl.constexpr,
+):
+    row = tl.program_id(0)
+    complete = tl.minimum(tl.maximum(tl.load(VALID + row * VS0), 0), 2048)
+    request = tl.load(TOKEN_TO_REQ + row * RS0).to(tl.int64)
+    selected = tl.minimum(tl.load(POSITIONS + row * PS0) + 1, tl.load(SEQ_LENS + request * SS0))
+    tail_start = tl.maximum(selected, 0) // 4 * 4
+    tail_dest = tl.minimum(complete, 512) * 4
+    if complete <= 512:
+        _write_stable_decode_groups(
+            LOGITS, OUT, row, complete, tail_start, selected, tail_dest,
+            LS0, LS1, OS0, BLOCK=512,
+        )
+    else:
+        _write_stable_decode_groups(
+            LOGITS, OUT, row, complete, tail_start, selected, tail_dest,
+            LS0, LS1, OS0, BLOCK=2048,
+        )
+    offset = tl.arange(0, 4)
+    tail = tl.where((tail_dest == 2048) & (tail_start + offset < selected), tail_start + offset, -1)
+    tl.store(OUT + row * OS0 + 2048 + offset, tail, offset < 3)
 
 
 def qwen_qsa_indexer_topk_expand(
@@ -16,6 +70,24 @@ def qwen_qsa_indexer_topk_expand(
 ):
     if logits.shape[0] != output.shape[0] or output.shape[1] != token_budget + compression - 1:
         raise ValueError("Invalid QSA index output shape")
+    if (
+        _DYNAMIC_STABLE_TOPK
+        and stable_decode
+        and logits.dtype == torch.bfloat16
+        and logits.shape == (output.shape[0], 2048)
+        and logits.shape[0] > 0
+        and token_budget == 2048
+        and compression == 4
+        and output.stride(1) == 1
+    ):
+        logger.info_once("CoreX dynamic stable BF16 QSA decode TopK active")
+        _dynamic_stable_decode_topk[(logits.shape[0],)](
+            logits, valid_lens, positions, seq_lens, token_to_req, output,
+            *logits.stride(), valid_lens.stride(0), positions.stride(0),
+            seq_lens.stride(0), token_to_req.stride(0), output.stride(0),
+            num_warps=4,
+        )
+        return output
     block_budget = token_budget // compression
     columns = min(logits.shape[1], block_budget)
     selected_tokens = torch.minimum(positions + 1, seq_lens[token_to_req.long()])

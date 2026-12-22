@@ -9,7 +9,7 @@
   "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/model_state.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/mixed-guard/graph_model_state.py",
   "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/qsa_cache.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/mixed-guard/graph_qsa_cache.py",
   "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/model.py": "qwen4-35b-corex/tp2x4/decode-corex/aggressive-mtp/model.py",
-  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/indexer_corex43.py": "qwen4-35b-corex/tp2x4/decode-corex/qsa-compact-topk/indexer_corex43_flat.py",
+  "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/indexer_corex43.py": "qwen4-35b-corex/tp2x4/decode-corex/c16-mainline/qsa-topk/indexer_corex43.py",
   "/work/runtime-overlay/vllm_iluvatar/distributed/device_communicators/ilu_communicator.py": "qwen4-35b-corex/tp2x4/optimize/ilu_communicator.py",
   "/work/runtime-overlay/vllm_iluvatar/models/qwen4_exp/speculative_state.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/prefill-parity/speculative_state.py",
   "/work/upstream/vllm-0.31.0/vllm/v1/worker/gpu/sample/watermark.py": "qwen4-35b-corex/tp2x4/decode-corex/mtp-wiring/watermark.py",
