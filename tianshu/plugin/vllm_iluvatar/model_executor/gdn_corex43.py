@@ -167,3 +167,108 @@ def verify(a_log, a, b, dt_bias, q, k, v, state, offsets, slots, accepted, *, ou
         num_stages=3,
     )
     return output, state
+
+
+# Exact-layout staging dispatch. The complete production source above is kept
+# verbatim, including all decode/verify functions and their original arithmetic.
+from contextlib import contextmanager
+from contextvars import ContextVar
+from vllm.logger import init_logger
+
+_exact_gdn_logger = init_logger(__name__)
+_PURE_PREFILL = ContextVar("corex_exact_gdn_pure_prefill", default=False)
+_exact_prefill_reference = prefill
+
+
+def metadata_is_pure_prefill(metadata):
+    return (getattr(metadata, "num_prefills", None) == 1
+            and getattr(metadata, "num_decodes", None) == 0
+            and getattr(metadata, "num_spec_decodes", 0) == 0)
+
+@contextmanager
+def exact_prefill_scope(metadata):
+    """Optional call-site hook around the real prefill call, never around decode."""
+    token = _PURE_PREFILL.set(metadata_is_pure_prefill(metadata))
+    try:
+        yield
+    finally:
+        _PURE_PREFILL.reset(token)
+
+@triton.jit
+def _prefill_head_major(
+    Q, K, V, G, BETA, INITIAL, OUTPUT, FINAL, OFFSETS,
+    T: tl.constexpr, H: tl.constexpr, HV: tl.constexpr, KD: tl.constexpr,
+    VD: tl.constexpr, BK: tl.constexpr, BV: tl.constexpr,
+):
+    sequence = tl.program_id(0)
+    head = tl.program_id(1)
+    key_head = head // (HV // H)
+    ki = tl.arange(0, BK)
+    vi = tl.program_id(2) * BV + tl.arange(0, BV)
+    if OFFSETS is None:
+        begin = sequence * T
+        end = begin + T
+    else:
+        begin = tl.load(OFFSETS + sequence).to(tl.int32)
+        end = tl.load(OFFSETS + sequence + 1).to(tl.int32)
+    state_offset = ((sequence * HV + head) * VD + vi[:, None]) * KD + ki[None, :]
+    state_mask = (vi[:, None] < VD) & (ki[None, :] < KD)
+    state = tl.load(INITIAL + state_offset, state_mask, 0).to(tl.float32)
+    for token in range(begin, end):
+        qk_offset = (key_head * T + token) * KD + ki
+        q = tl.load(Q + qk_offset, ki < KD, 0).to(tl.float32)
+        k = tl.load(K + qk_offset, ki < KD, 0).to(tl.float32)
+        q *= KD ** -0.5
+        scalar_offset = head * T + token
+        value_offset = scalar_offset * VD + vi
+        v = tl.load(V + value_offset, vi < VD, 0).to(tl.float32)
+        state *= tl.exp(tl.load(G + scalar_offset).to(tl.float32))
+        delta = (v - tl.sum(state * k[None, :], 1)) * tl.load(BETA + scalar_offset).to(tl.float32)
+        state += delta[:, None] * k[None, :]
+        output_offset = (token * HV + head) * VD + vi
+        tl.store(OUTPUT + output_offset, tl.sum(state * q[None, :], 1), vi < VD)
+    tl.store(FINAL + state_offset, state, state_mask)
+
+def _exact_eligible(q, k, v, g, beta, state, offsets, normalize, pure_prefill):
+    return (pure_prefill is True and normalize is False and q.is_cuda
+            and q.ndim == k.ndim == v.ndim == 4 and q.shape == k.shape
+            and q.shape[0] == 1 and q.shape[1] >= 2048
+            and q.shape[2] > 0 and v.shape[2] % q.shape[2] == 0
+            and q.shape[-1] == v.shape[-1] == 128
+            and v.shape[:2] == q.shape[:2]
+            and q.dtype == k.dtype == v.dtype == torch.bfloat16
+            and state.dtype == g.dtype == beta.dtype == torch.float32
+            and state.shape == (1, v.shape[2], 128, 128)
+            and g.shape == beta.shape == (1, q.shape[1], v.shape[2])
+            and (offsets is None or offsets.numel() == 2))
+
+def _exact_launch(q, k, v, g, beta, state, offsets, output_buffer):
+    if triton is None:
+        raise RuntimeError("CoreX Triton is required for the opt-in head-major path")
+    _, tokens, heads, key_dim = k.shape
+    value_heads, value_dim = v.shape[-2:]
+    tensors = [x.flatten(0, 1).transpose(0, 1).contiguous() for x in (q, k, v, g, beta)]
+    output = torch.empty_like(v, memory_format=torch.contiguous_format)
+    final = torch.empty_like(state, memory_format=torch.contiguous_format)
+    # Match production's exact footprint, including 512..1023 using BV16.
+    value_tile = 4 if tokens >= 1024 else 16
+    _prefill_head_major[(1, value_heads, triton.cdiv(value_dim, value_tile))](
+        *tensors, state.contiguous(), output, final, offsets,
+        tokens, heads, value_heads, key_dim, value_dim,
+        triton.next_power_of_2(key_dim), value_tile, num_warps=2,
+    )
+    if output_buffer is not None:
+        output_buffer.reshape(-1)[:output.numel()].copy_(output.reshape(-1))
+    return output, final
+
+def prefill(q, k, v, g, beta, initial_state, output_final_state, offsets, normalize, output_buffer):
+    if not _exact_eligible(q, k, v, g, beta, initial_state, offsets, normalize,
+                           _PURE_PREFILL.get()):
+        return _exact_prefill_reference(q, k, v, g, beta, initial_state,
+                                        output_final_state, offsets, normalize, output_buffer)
+    output, state = _exact_launch(q, k, v, g, beta, initial_state, offsets, output_buffer)
+    _exact_gdn_logger.info_once(
+        "CoreX exact GDN head-major HIT: pure single prefill, rows>=2048, "
+        "normalize=False, original FP32 recurrence/warp/reduction"
+    )
+    return output, state if output_final_state else None
