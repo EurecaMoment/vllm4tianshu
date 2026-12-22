@@ -56,7 +56,8 @@
     "corex_qsa_serial_verify_index_logits": true,
     "corex_qwen4_mtp_gdn_verifier": true,
     "corex_qwen4_mtp_separate_verification": true,
-    "corex_qwen4_mtp_graph_canary": true
+    "corex_qwen4_mtp_graph_canary": true,
+    "corex_qwen4_mtp_prefill_last_row": true
   },
   "mamba-ssm-cache-dtype": "float32",
   "enforce-eager": false,

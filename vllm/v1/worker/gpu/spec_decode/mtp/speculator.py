@@ -50,6 +50,9 @@ class MTPSpeculator(AutoRegressiveSpeculator):
             # The generic drafter writes the index mapping in place before
             # proposal. Both initial and autoregressive calls see this buffer.
             set_verification_slots(self.idx_mapping)
+        bind_prefill_rows = getattr(draft_model.model, "bind_prefill_rows", None)
+        if bind_prefill_rows is not None:
+            bind_prefill_rows(self.last_token_indices)
         spec_config = self.vllm_config.speculative_config
         draft_hf_config = (
             spec_config.draft_model_config.hf_config

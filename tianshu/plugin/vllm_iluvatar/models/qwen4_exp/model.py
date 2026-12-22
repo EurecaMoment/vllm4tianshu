@@ -383,6 +383,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ple_conv_state: torch.Tensor | None,
         ple_state_indices: torch.Tensor | None,
         state_indices: torch.Tensor | None,
+        draft_last_row: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         _stage_diag(self.diag_name + " input", hidden_states)
         attn_hc = self.attn_hyper_connection
@@ -418,10 +419,19 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.layer_type == "linear_attention":
             attn_out = self.linear_attn(hidden_states=block_input)
         elif self.layer_type == "full_attention":
-            attn_out = self.self_attn(
-                hidden_states=block_input,
-                positions=positions,
-            )
+            if draft_last_row is None:
+                attn_out = self.self_attn(
+                    hidden_states=block_input,
+                    positions=positions,
+                )
+            else:
+                attn_out = self.self_attn(
+                    hidden_states=block_input,
+                    positions=positions,
+                    draft_last_row=draft_last_row,
+                )
+                hidden_states = hidden_states.index_select(0, draft_last_row)
+                injection = injection.index_select(0, draft_last_row)
         else:
             raise ValueError("Invalid layer_type")
         _stage_diag(self.diag_name + " attn_out", attn_out)

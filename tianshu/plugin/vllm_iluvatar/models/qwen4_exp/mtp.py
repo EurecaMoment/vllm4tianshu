@@ -20,7 +20,9 @@ import torch
 from torch import nn
 
 from vllm.compilation.decorators import support_torch_compile
-from vllm.config import VllmConfig, replace, set_current_vllm_config
+from vllm.config import CUDAGraphMode, VllmConfig, replace, set_current_vllm_config
+from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.fused_moe.utils import (
     is_model_fused_shared_expert_compatible,
@@ -49,6 +51,7 @@ from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
 
+from .attention import Qwen4ExpQSAAttention
 from .hyperconnection import GatedResidual, HyperConnectionConfig
 from .indexer import QSAPoolCarry
 from .speculative_state import QSAVerificationHistory
@@ -59,6 +62,9 @@ from .model import (
     Qwen4ExpMixtureOfExperts,
     Qwen4ExpSparseMoeBlock,
 )
+
+
+logger = init_logger(__name__)
 
 
 def _remap_ignored_layers(
@@ -188,6 +194,16 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.scheduler_config = vllm_config.scheduler_config
         self.max_model_len = vllm_config.model_config.max_model_len
         self.draft_tokens = vllm_config.num_speculative_tokens
+        parallel = vllm_config.parallel_config
+        self.slice_prefill = (
+            bool((vllm_config.additional_config or {}).get("corex_qwen4_mtp_prefill_last_row"))
+            and parallel.pipeline_parallel_size == 1
+            and parallel.data_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and not parallel.use_sequence_parallel_moe
+            and self.draft_tokens == 1
+        )
+        self.prefill_rows: torch.Tensor | None = None
 
         self.mtp_start_layer_idx = config.num_hidden_layers
         self.num_mtp_layers = getattr(config, "mtp_num_hidden_layers", 1)
@@ -294,6 +310,31 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             ):
                 yield attention
 
+    def bind_prefill_rows(self, rows: torch.Tensor) -> None:
+        self.prefill_rows = rows
+
+    def _last_prefill_row(
+        self, layer: Qwen4ExpDecoderLayer, num_rows: int
+    ) -> torch.Tensor | None:
+        if (
+            not self.slice_prefill
+            or self.num_mtp_layers != 1
+            or self.prefill_rows is None
+            or not is_forward_context_available()
+            or torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        ctx = get_forward_context()
+        metadata = ctx.attn_metadata
+        if ctx.cudagraph_runtime_mode != CUDAGraphMode.NONE or not isinstance(metadata, dict):
+            return None
+        attention = layer.self_attn
+        if not isinstance(attention, Qwen4ExpQSAAttention):
+            return None
+        if attention.can_slice_long_prefill(metadata, num_rows):
+            return self.prefill_rows[:1].long()
+        return None
+
     def set_skip_topk(self, skip: bool) -> None:
         """Select on MTP step 0 and reuse its QSA indices on later steps."""
         for attention in self._iter_qsa_attentions():
@@ -352,6 +393,10 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         current_step_idx = spec_step_idx % self.num_mtp_layers
         layer = self.layers[current_step_idx]
         layer.diag_name = f"mtp.{current_step_idx}"
+        num_rows = hidden_states.shape[0]
+        last_row = self._last_prefill_row(layer, num_rows) if spec_step_idx == 0 else None
+        if last_row is not None:
+            logger.info_once("CoreX MTP long prefill: full KV writes, last-row QSA and MoE")
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
             prev_block_output=None,
@@ -363,6 +408,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             ple_conv_state=None,
             ple_state_indices=None,
             state_indices=None,
+            draft_last_row=last_row,
         )
         if not get_pp_group().is_last_rank:
             # As in the target model, PP carries a materialized tensor rather
@@ -381,6 +427,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 hidden_states, block_output, injection
             )
         )
+        if last_row is not None:
+            full_sample = sample_hidden_states.new_zeros((num_rows, hidden_size))
+            full_multi = multi_hidden.new_zeros((num_rows, hc_count * hidden_size))
+            full_sample.index_copy_(0, last_row, sample_hidden_states)
+            full_multi.index_copy_(0, last_row, multi_hidden)
+            return full_sample, full_multi
         return sample_hidden_states, multi_hidden
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:

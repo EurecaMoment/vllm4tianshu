@@ -30,6 +30,8 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.models.utils import maybe_prefix
 
+from .hc_tail_corex43 import silu_up_mix
+
 from .hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
@@ -123,6 +125,20 @@ class GatedResidual(nn.Module):
             return_bias=False,
         )
 
+    def _tail(self, normalized, lowrank):
+        # Narrow BF16 Qwen4-35B geometry; every other shape uses the original.
+        layer = self.input_mix_weight_up
+        candidate = None
+        if type(layer) is ReplicatedLinear:
+            candidate = silu_up_mix(
+                normalized, lowrank, layer.weight, self.hc_count
+            )
+        if candidate is not None:
+            return candidate
+        activated = hc_silu(lowrank, self.hc_count)
+        gates = self.input_mix_weight_up(activated)
+        return hc_gate_mix(normalized, gates, self.hc_count)
+
     def mix(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -142,9 +158,7 @@ class GatedResidual(nn.Module):
             lora = self.input_mix_weight_down(xn)
             injection = None
 
-        lora = hc_silu(lora, self.hc_count)
-        gate = self.input_mix_weight_up(lora)  # [M, D]
-        block_input = hc_gate_mix(xn, gate, self.hc_count)
+        block_input = self._tail(xn, lora)
 
         return hidden_states, block_input, injection
 
@@ -178,9 +192,7 @@ class GatedResidual(nn.Module):
             lora = self.input_mix_weight_down(xn)
             injection = None
 
-        lora = hc_silu(lora, self.hc_count)
-        gate = self.input_mix_weight_up(lora)  # [M, D]
-        block_input = hc_gate_mix(xn, gate, self.hc_count)
+        block_input = self._tail(xn, lora)
 
         return hidden_states, block_input, injection
 

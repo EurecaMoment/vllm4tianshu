@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import ClassVar, cast
 
 import torch
@@ -210,7 +211,7 @@ class Qwen4ExpQSAIxformerImpl(FlashAttentionImpl):
 
         if (self.upstream_prefill and num_reqs == 1 and
                 attn_metadata.max_seq_len >= 8192 and attn_metadata.max_query_len >= 256):
-            from upstream_qsa_corex43 import qsa_sparse_paged_attention
+            from .upstream_qsa_corex43 import qsa_sparse_paged_attention
 
             logger.info_once("Using vLLM v0.31.0 upstream QSA BF16 split-K for CoreX long prefill")
             target = output[:num_tokens].reshape_as(query[:num_tokens])
@@ -417,6 +418,27 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
         )
 
+    def can_slice_long_prefill(self, metadata: dict, num_rows: int) -> bool:
+        main = metadata.get(self.layer_name)
+        side = metadata.get(self.indexer.compressed_key_cache.prefix)
+        return bool(
+            getattr(self.impl, "upstream_prefill", False)
+            and self.indexer.compact_native_prefill
+            and not self.indexer.skip_topk
+            and main is not None
+            and side is not None
+            and main.num_actual_tokens == side.num_actual_tokens == num_rows
+            and main.max_query_len == num_rows
+            and num_rows >= 256
+            and main.max_seq_len >= 8192
+            and side.query_start_loc.numel() == 2
+            and side.num_decodes == 0
+            and side.prefill is not None
+            and not any(verify for _, _, verify in getattr(
+                self.indexer, "serial_reduction_spans", ()
+            ))
+        )
+
     def _run_qsa(
         self,
         hidden_states: torch.Tensor,
@@ -426,6 +448,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         value: torch.Tensor,
         output: torch.Tensor,
         gate: torch.Tensor | None = None,
+        draft_last_row: torch.Tensor | None = None,
     ) -> None:
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
@@ -447,13 +470,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
+        output_rows = num_tokens if draft_last_row is None else 1
         selected = self.indexer(
             hidden_states,
             positions,
-            self.topk_indices_buffer[:num_tokens],
+            self.topk_indices_buffer[:output_rows],
+            draft_last_row=draft_last_row,
         )
         if selected.shape != (
-            num_tokens,
+            output_rows,
             self.indexer.output_width,
         ):
             raise RuntimeError("QSA indexer returned an invalid selection shape")
@@ -465,6 +490,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache,
             main_metadata.slot_mapping,
         )
+        token_to_req = side_metadata.token_to_req
+        spans = getattr(self.indexer, "serial_reduction_spans", ())
+        if draft_last_row is not None:
+            query = query.index_select(0, draft_last_row)
+            gate = None if gate is None else gate.index_select(0, draft_last_row)
+            token_to_req = token_to_req.index_select(0, draft_last_row)
+            main_metadata = replace(main_metadata, num_actual_tokens=1)
+            spans = ()
         impl.forward_qsa(
             self,
             query,
@@ -473,16 +506,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.kv_cache,
             main_metadata,
             output,
-            token_to_req=side_metadata.token_to_req,
+            token_to_req=token_to_req,
             num_reqs=side_metadata.query_start_loc.shape[0] - 1,
             gate=gate,
-            serial_reduction_spans=getattr(self.indexer, "serial_reduction_spans", ()),
+            serial_reduction_spans=spans,
         )
 
     def forward(
         self,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
+        draft_last_row: torch.Tensor | None = None,
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
@@ -490,6 +524,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         query = q.view(num_tokens, self.num_heads, self.head_dim)
         key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+        if draft_last_row is not None:
+            attn_output = torch.empty_like(query[:1])
+            self._run_qsa(
+                hidden_states, positions, query, key, value, attn_output, gate,
+                draft_last_row=draft_last_row,
+            )
+            output, _ = self.o_proj(attn_output.flatten(1))
+            return output
         attn_output = torch.empty_like(query)
         encoded_layer_name = _encode_layer_name(self.layer_name)
         gate_arg = gate if gate is not None else query.new_empty(0)

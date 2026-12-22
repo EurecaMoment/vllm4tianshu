@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import cast
 
 import torch
@@ -307,11 +307,44 @@ class QSAIndexer(nn.Module):
             )
         return out
 
+    def _run_last_prefill_row(
+        self,
+        query: torch.Tensor,
+        cache: torch.Tensor,
+        metadata: QSAForwardMetadata,
+        row: torch.Tensor,
+        out: torch.Tensor | None,
+    ) -> torch.Tensor:
+        # One prefill request, possibly partitioned by the QSA workspace budget.
+        # Its terminal query belongs to the final chunk. Preserve the full KV
+        # sequence and the existing prefill scoring and TopK implementations.
+        assert metadata.prefill is not None
+        chunk = metadata.prefill.chunks[-1]
+        offsets = torch.arange(2, device=query.device, dtype=chunk.cu_seqlens_q.dtype)
+        compact_chunk = replace(
+            chunk,
+            token_start=0,
+            token_end=1,
+            cu_seqlens_q=offsets,
+            valid_lens=chunk.valid_lens.index_select(0, row - chunk.token_start),
+            max_q_len=1,
+        )
+        compact_metadata = replace(
+            metadata,
+            logical_positions=metadata.logical_positions.index_select(0, row),
+            token_to_req=metadata.token_to_req.index_select(0, row),
+            num_actual_tokens=1,
+            num_prefill_tokens=1,
+            prefill=replace(metadata.prefill, chunks=[compact_chunk]),
+        )
+        return self._run_indexer(query.index_select(0, row), cache, compact_metadata, out)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         out: torch.Tensor | None = None,
+        draft_last_row: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return fixed-width request-relative token indices padded with ``-1``."""
 
@@ -393,6 +426,10 @@ class QSAIndexer(nn.Module):
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out
 
+        if draft_last_row is not None:
+            return self._run_last_prefill_row(
+                q, compressed_key_cache, compressed_metadata, draft_last_row, out
+            )
         return self._run_indexer(q, compressed_key_cache, compressed_metadata, out)
 
 
