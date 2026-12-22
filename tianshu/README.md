@@ -1,6 +1,6 @@
 # vLLM for Tianshu (CoreX 4.3)
 
-This branch is based on upstream vLLM v0.31.0 (`db9527a46873454610df6dbedf79a36d6bf1a7f6`). The plugin source is derived from Deep-Spark/vllm-iluvatar commit `4abbacc741dad3f28250a44c825f8f16d54f3bdf` with the CoreX 4.3 compatibility changes. The transplanted vLLM and plugin files incorporate the nineteen source overrides loaded by the accepted Qwen4 runtime. See `production-overlays.json` for provenance. The BF16 MoE tuning table is in `moe-configs/`.
+This branch is based on upstream vLLM v0.31.0 (`db9527a46873454610df6dbedf79a36d6bf1a7f6`). The plugin source is derived from Deep-Spark/vllm-iluvatar commit `4abbacc741dad3f28250a44c825f8f16d54f3bdf` with the CoreX 4.3 compatibility changes. The transplanted vLLM and plugin files incorporate the accepted Qwen4 runtime overlays. See `production-overlays.json` for source provenance. The fork packages the long QSA and HC tail functions as sibling modules and splits the flat QSA indexer into indexing and TopK modules. The provenance map records source files and is separate from the live Docker bind configuration. The BF16 MoE tuning table is in `moe-configs/`.
 
 ## Runtime
 
@@ -20,4 +20,4 @@ The production configuration keeps 262144 context, 16 sequences, 4096 batched to
 
 `experiments/` preserves candidate implementation sources for GDN, QSA, MoE, MTP and communication. They are not imported by the production launcher. Some candidates failed output parity, throughput or stability tests, so they must be revalidated before enabling them. The source-only regression scripts under `tests/` retain their original vendor-runtime assumptions.
 
-The production acceptance on four TP2 replicas used 64 concurrent 1024-input/128-output requests, 426.69 output tokens/s aggregate and 8.03 s P95 TTFT, and passed the 262112-input-token multimodal fixture. This is the measured configuration being archived, not a promise for other hardware or workloads.
+The initial BF16 MoE tuning baseline on four TP2 replicas used 64 concurrent 1024-input/128-output requests, 426.69 output tokens/s aggregate and 8.03 s P95 TTFT, and passed the 262112-input-token multimodal fixture. Subsequent results are versioned against that runtime and use the same request shapes.
